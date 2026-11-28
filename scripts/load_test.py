@@ -173,22 +173,51 @@ def run_throughput(base_url: str, clients: int, duration: float, timeout: float)
     return {"summary": summarise(samples, elapsed), "samples": samples}
 
 
+def add_shared_options(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
+    """Accept shared options before or after the mode name.
+
+    Subcommand copies use SUPPRESS so they never overwrite a value that was
+    given before the mode name.
+    """
+    unset = None if top_level else argparse.SUPPRESS
+    parser.add_argument("--base-url", default=unset, help="e.g. http://34.1.2.3")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=900 if top_level else argparse.SUPPRESS,
+        help="per-request timeout in seconds",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=unset,
+        help="write summary and raw samples as JSON",
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base-url", required=True, help="e.g. http://34.1.2.3")
-    parser.add_argument("--timeout", type=float, default=900, help="per-request timeout in seconds")
-    parser.add_argument("--output", type=Path, help="write summary and raw samples as JSON")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_shared_options(parser, top_level=True)
 
     modes = parser.add_subparsers(dest="mode", required=True)
 
     conflict = modes.add_parser("conflict")
+    add_shared_options(conflict, top_level=False)
     conflict.add_argument("--clients", type=int, default=5)
 
     throughput = modes.add_parser("throughput")
+    add_shared_options(throughput, top_level=False)
     throughput.add_argument("--clients", type=int, default=10)
     throughput.add_argument("--duration", type=float, default=120, help="seconds")
 
     args = parser.parse_args()
+
+    if not args.base_url:
+        parser.error("--base-url is required (before or after the mode name)")
+
     base_url = args.base_url.rstrip("/")
     started_utc = datetime.now(timezone.utc).isoformat()
 

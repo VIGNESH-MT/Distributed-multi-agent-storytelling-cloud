@@ -865,6 +865,175 @@ A second deployment target runs the same image on a regional, private-node GKE c
 - Concurrency and throughput experiments: `scripts/load_test.py`
 - Step-by-step guide: [`docs/gcp-deployment.md`](docs/gcp-deployment.md)
 
+### 13.5 Step-by-step: from zero to a working GCP deployment
+
+Work through these steps in order. Each one ends with a check; only continue when it passes.
+
+#### Terminology: project, VMs and managed services
+
+| Term | What it is |
+|---|---|
+| **GCP project** | A container for resources, billing and permissions. It is not a machine. |
+| **GKE nodes** | The virtual machines (Compute Engine instances) that run the containers. You get one per zone (3 in total). |
+| **Pods** | Containers scheduled onto the nodes (API and agents). |
+| **Cloud SQL** | A managed PostgreSQL service. Google runs the database server, so there is no VM to administer. |
+| **Artifact Registry** | Stores the container image that every node pulls. |
+
+#### Step 0: Push the code (your Windows machine)
+
+```powershell
+cd c:\Users\kanis\projects_beta\Distributed-multi-agent-storytelling-cloud
+git add -A
+git commit -m "Add GKE deployment"
+git push -u origin dev-phase-gcp-1
+```
+
+Check: the branch appears on GitHub.
+
+#### Step 1: Prepare the Google Cloud project (browser, once)
+
+1. Sign in at <https://console.cloud.google.com>.
+2. Create a project from the project picker and note its **Project ID** (not the name).
+3. Link a billing account under **Billing**. Free-trial credit works.
+4. Create a budget under **Billing > Budgets & alerts** (for example 50 USD, with alerts at 50, 90 and 100%).
+5. Create a Gemini API key at <https://aistudio.google.com/apikey>.
+
+Check: the project shows billing as **Enabled**.
+
+#### Step 2: Open Cloud Shell and configure
+
+1. Click the `>_` icon (top right) in the console to open Cloud Shell.
+2. Run:
+
+   ```bash
+   gcloud config set project YOUR_PROJECT_ID
+   git clone https://github.com/VIGNESH-MT/Distributed-multi-agent-storytelling-cloud.git
+   cd Distributed-multi-agent-storytelling-cloud
+   git checkout dev-phase-gcp-1
+   cp scripts/gcp/config.env.example scripts/gcp/config.env
+   nano scripts/gcp/config.env
+   chmod +x scripts/gcp/*.sh
+   ```
+
+3. In `config.env`, set `PROJECT_ID=YOUR_PROJECT_ID` and `AGENT_PROVIDER=mock` for the first run. Mock agents test the infrastructure without Gemini costs.
+
+Check: `ls scripts/gcp` lists the scripts.
+
+#### Step 3: Provision the infrastructure (about 25 minutes)
+
+```bash
+./scripts/gcp/01-provision.sh
+```
+
+The script creates the network, Cloud NAT, the database, the registry, the static IP and the GKE cluster. It is safe to re-run.
+
+Check: `kubectl get nodes -L topology.kubernetes.io/zone` shows 3 `Ready` nodes in 3 different zones.
+
+If it fails partway, fix the error and run the same command again.
+- Quota or CPU limit: set `MAX_NODES=3` in `config.env`.
+- `master-ipv4-cidr` error: add `--master-ipv4-cidr 172.16.0.32/28` to the cluster create command in `01-provision.sh`.
+
+#### Step 4: Build the image (about 5 minutes)
+
+```bash
+./scripts/gcp/02-build.sh
+```
+
+Check: the output ends with `Image pushed`. If Cloud Build reports a permission error, set `BUILD_WITH=docker` in `config.env` and run the script again.
+
+#### Step 5: Deploy
+
+```bash
+./scripts/gcp/03-deploy.sh
+```
+
+The script runs the database migration, starts the API and the three agents, and creates the load balancer.
+
+Check:
+- The migration log shows the Alembic upgrade with no errors.
+- `kubectl -n storytelling get pods -o wide` shows 2 `Running` pods per service, spread across nodes.
+- `kubectl -n storytelling get hpa` lists 4 autoscalers.
+
+#### Step 6: Verify the application end to end
+
+Wait 5 to 10 minutes after the first deploy; the load balancer returns 404 or 502 until it is ready.
+
+```bash
+STATIC_IP=$(gcloud compute addresses describe storytelling-ip --global --format='value(address)')
+curl http://$STATIC_IP/health
+curl http://$STATIC_IP/health/ready
+```
+
+Expected: `healthy`, then `ready`. The `ready` response confirms the API can reach Cloud SQL.
+
+Run a full multi-agent revision:
+
+```bash
+curl -s -X POST http://$STATIC_IP/stories -H 'Content-Type: application/json' \
+  -d '{"title":"Test","initial_content":"Mira notices a signal from an abandoned island."}'
+# copy the "id" from the response, then:
+curl -s -X POST http://$STATIC_IP/stories/STORY_ID/agentic-revisions -H 'Content-Type: application/json' \
+  -d '{"expected_version":1,"user_request":"Continue the story with a meaningful discovery."}'
+```
+
+Check: `"status":"committed"`, `committed_version` is 2, and every entry in `provenance.agent_traces` has `"execution_location":"remote"`. Also open `http://STATIC_IP/` in a browser.
+
+If the revision returns 502, read the agent logs: `kubectl -n storytelling logs deploy/storytelling-plot-agent`.
+
+#### Step 7: Switch to real Gemini agents
+
+```bash
+printf '%s' "YOUR_GEMINI_KEY" | gcloud secrets create gemini-api-key --data-file=-
+nano scripts/gcp/config.env      # set AGENT_PROVIDER=gemini
+./scripts/gcp/03-deploy.sh
+```
+
+Check: the Step 6 revision now shows `"provider":"gemini"` and a model name in the traces.
+
+#### Step 8: Collect evidence for the report and video
+
+1. **Consistency under concurrent users:**
+
+   ```bash
+   pip install --user httpx
+   python3 scripts/load_test.py --base-url http://$STATIC_IP conflict --clients 5 --output experiments/conflict-5.json
+   ```
+
+   Expected: exactly one `committed`, the rest `conflict`, and `"consistent": true`.
+
+2. **Dynamic scaling:** set `AGENT_PROVIDER=mock` and `MOCK_AGENT_CPU_MS=300`, then run `./scripts/gcp/03-deploy.sh`. In one tab, watch `kubectl -n storytelling get hpa -w`. In another, run:
+
+   ```bash
+   python3 scripts/load_test.py --base-url http://$STATIC_IP throughput --clients 20 --duration 300 --output experiments/throughput-20.json
+   ```
+
+   Agent replicas should grow from 2 towards 4. Report these results as synthetic, because they use mock agents.
+
+3. **Fault tolerance:** delete a critic pod and confirm requests still succeed:
+
+   ```bash
+   kubectl -n storytelling delete pod -l app.kubernetes.io/name=storytelling-critic-agent
+   ```
+
+   Section 8.4 of [`docs/gcp-deployment.md`](docs/gcp-deployment.md) also covers draining a node.
+
+4. **Monitoring:** capture the workload charts in the console (Kubernetes Engine > Workloads) and Cloud Monitoring.
+
+Take screenshots as you go; the report needs them.
+
+#### Step 9: Tear down to stop charges
+
+```bash
+./scripts/gcp/99-teardown.sh
+```
+
+Download your `experiments/*.json` files first. Teardown deletes the database and all stories.
+
+#### Known limits
+
+- The GCP scripts have not yet been run against a real project, so the first run may surface small errors. Fix them in `scripts/gcp/` as they appear.
+- `tests/test_story_service.py` and the live readiness test need a running PostgreSQL. Run them against Cloud SQL from inside the cluster, or against a local database on port 15432.
+
 ## 14. Testing and Verification
 
 The project uses application-level automated tests and infrastructure-level verification.
