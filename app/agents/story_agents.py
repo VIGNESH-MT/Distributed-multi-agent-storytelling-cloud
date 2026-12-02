@@ -150,9 +150,13 @@ def run_critic_agent(
                 "Evaluate the plot and character proposals against the canonical "
                 "story and user requirements. Identify contradictions, unsupported "
                 "events, broken causal links and inconsistent motivations. "
-                "Be rigorous and specific. Approve only when the continuation is "
-                "coherent enough to commit. A score alone does not determine "
-                "approval: explain any blocking issues."
+                "coherence_score must be an integer from 0 to 100 inclusive; "
+                "never score on a 0 to 10 scale. "
+                "Set approved to true only when coherence_score is at least 70 "
+                "and there are no blocking continuity or causal issues. "
+                "If approved is false, provide concrete revision_instructions. "
+                "Keep the explanation consistent with the score. "
+                "Be rigorous and specific."
             )
         ),
         HumanMessage(
@@ -162,7 +166,8 @@ def run_critic_agent(
                 f"User requirements:\n{user_request}\n\n"
                 f"Plot proposal:\n{plot.model_dump_json(indent=2)}\n\n"
                 f"Character proposal:\n{character.model_dump_json(indent=2)}\n\n"
-                "Return a structured critical evaluation."
+                "Return a structured critical evaluation with coherence_score "
+                "on a 0-100 scale."
             )
         ),
     ]

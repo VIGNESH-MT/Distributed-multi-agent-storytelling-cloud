@@ -4,10 +4,13 @@ const state = {
     story: null,
     busy: false,
     recent: [],
-    toastTimer: null
+    toastTimer: null,
+    eventSource: null,
+    applyingRemoteUpdate: false
 };
 
 const STORAGE_KEY = "storytelling-studio-recent-v1";
+const AGENTIC_CLIENT_RETRIES = 1;
 
 function loadRecent() {
     try {
@@ -82,6 +85,73 @@ async function api(path, options = {}) {
     return body;
 }
 
+function stopStoryStream() {
+    if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+    }
+}
+
+function startStoryStream(storyId) {
+    stopStoryStream();
+
+    const source = new EventSource(
+        `/stories/${encodeURIComponent(storyId)}/stream`
+    );
+    state.eventSource = source;
+
+    source.addEventListener("story", (event) => {
+        let payload;
+        try {
+            payload = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+
+        if (!state.story || state.story.id !== payload.id) {
+            return;
+        }
+
+        // Do not overwrite local edits the user is typing.
+        const editor = $("storyEditor");
+        const dirty = editor.value !== state.story.content;
+        if (dirty || state.busy) {
+            if (payload.version !== state.story.version) {
+                $("saveStatus").textContent =
+                    `Remote version ${payload.version} available`;
+            }
+            return;
+        }
+
+        if (payload.version === state.story.version) {
+            return;
+        }
+
+        state.applyingRemoteUpdate = true;
+        renderStory({
+            ...state.story,
+            title: payload.title,
+            content: payload.content,
+            version: payload.version,
+            updated_at: payload.updated_at
+        }, { fromStream: true });
+        state.applyingRemoteUpdate = false;
+        toast(`Story updated to version ${payload.version}.`);
+    });
+
+    source.addEventListener("deleted", () => {
+        toast("This story was deleted.");
+        stopStoryStream();
+    });
+
+    source.onerror = () => {
+        // Browser reconnects automatically for EventSource.
+        setConnection(false);
+    };
+
+    source.onopen = () => setConnection(true);
+}
+
 function renderRecent() {
     const container = $("storyList");
     container.replaceChildren();
@@ -120,7 +190,7 @@ function updateWordCount() {
     $("wordCount").textContent = `${count} words`;
 }
 
-function renderStory(story) {
+function renderStory(story, options = {}) {
     state.story = story;
 
     $("welcomePanel").classList.add("hidden");
@@ -132,12 +202,20 @@ function renderStory(story) {
     $("versionLabel").textContent = `Version ${story.version}`;
     $("updatedLabel").textContent =
         `Updated ${new Date(story.updated_at).toLocaleString()}`;
-    $("saveStatus").textContent = "Loaded";
+    $("saveStatus").textContent = options.fromStream
+        ? "Live update"
+        : "Loaded";
 
-    $("workflowResult").classList.add("hidden");
+    if (!options.fromStream) {
+        $("workflowResult").classList.add("hidden");
+    }
 
     updateWordCount();
     rememberStory(story);
+
+    if (!options.fromStream) {
+        startStoryStream(story.id);
+    }
 }
 
 async function loadStory(id) {
@@ -153,6 +231,7 @@ async function loadStory(id) {
         if (error.status === 404) {
             state.recent = state.recent.filter(item => item.id !== id);
             saveRecent();
+            stopStoryStream();
         }
     } finally {
         setBusy(false);
@@ -249,6 +328,19 @@ async function loadStoryWithoutOverlay(id) {
     renderStory(story);
 }
 
+async function requestAgenticRevision(storyId, expectedVersion, prompt) {
+    return api(
+        `/stories/${encodeURIComponent(storyId)}/agentic-revisions`,
+        {
+            method: "POST",
+            body: JSON.stringify({
+                expected_version: expectedVersion,
+                user_request: prompt
+            })
+        }
+    );
+}
+
 async function generateContinuation() {
     if (!state.story || state.busy) return;
 
@@ -260,7 +352,7 @@ async function generateContinuation() {
     }
 
     const storyId = state.story.id;
-    const expectedVersion = state.story.version;
+    let expectedVersion = state.story.version;
 
     $("workflowResult").classList.add("hidden");
 
@@ -271,28 +363,52 @@ async function generateContinuation() {
             "Generating proposals, evaluating narrative coherence and committing the approved result."
         );
 
-        const result = await api(
-            `/stories/${encodeURIComponent(storyId)}/agentic-revisions`,
-            {
-                method: "POST",
-                body: JSON.stringify({
-                    expected_version: expectedVersion,
-                    user_request: prompt
-                })
+        let result;
+        let attempts = 0;
+
+        while (true) {
+            try {
+                result = await requestAgenticRevision(
+                    storyId,
+                    expectedVersion,
+                    prompt
+                );
+                break;
+            } catch (error) {
+                if (error.status === 409 && attempts < AGENTIC_CLIENT_RETRIES) {
+                    attempts += 1;
+                    const latest = await api(
+                        `/stories/${encodeURIComponent(storyId)}`
+                    );
+                    expectedVersion = latest.version;
+                    state.story = latest;
+                    $("busyDescription").textContent =
+                        "Story changed; rebasing agents onto the latest version...";
+                    continue;
+                }
+                throw error;
             }
-        );
+        }
 
         if (result.status === "committed") {
             await loadStoryWithoutOverlay(storyId);
             renderWorkflowResult(result);
-            toast(`AI continuation committed as version ${result.committed_version}.`);
+            const rebaseNote = result.conflict_rebases
+                ? ` (${result.conflict_rebases} conflict rebase)`
+                : "";
+            toast(
+                `AI continuation committed as version ${result.committed_version}${rebaseNote}.`
+            );
         } else {
+            renderWorkflowResult(result);
             toast(`Workflow returned status: ${result.status}`);
         }
     } catch (error) {
         if (error.status === 409) {
             toast("The story changed during generation. Refreshing canonical state.");
             await loadStoryWithoutOverlay(storyId);
+        } else if (error.status === 503) {
+            toast("An agent is temporarily unavailable. Retry shortly.");
         } else {
             toast(`AI workflow failed: ${error.message}`);
         }
@@ -337,7 +453,8 @@ $("saveButton").addEventListener("click", saveRevision);
 $("generateButton").addEventListener("click", generateContinuation);
 $("storyEditor").addEventListener("input", updateWordCount);
 
+window.addEventListener("beforeunload", stopStoryStream);
+
 loadRecent();
 checkHealth();
 setInterval(checkHealth, 30000);
-

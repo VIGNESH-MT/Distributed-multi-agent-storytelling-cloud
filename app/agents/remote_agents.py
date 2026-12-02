@@ -1,11 +1,19 @@
 ﻿"""HTTP clients used by the LangGraph coordinator to call remote agents."""
 
+from __future__ import annotations
+
 import os
 
 import httpx
 
 from app.agent_services.common import AgentExecutionResponse
 from app.agents.provenance import AgentExecutionTrace
+from app.agents.resilience import (
+    AGENT_RETRY_ATTEMPTS,
+    CircuitOpenError,
+    agent_circuit_breaker,
+    sleep_backoff,
+)
 from app.agents.schemas import (
     CharacterProposal,
     CriticEvaluation,
@@ -28,6 +36,24 @@ CRITIC_AGENT_URL = os.getenv(
     "http://storytelling-critic-agent:8000",
 ).rstrip("/")
 
+AGENT_REQUEST_TIMEOUT_SECONDS = float(
+    os.getenv("AGENT_REQUEST_TIMEOUT_SECONDS", "240")
+)
+
+# Low-level transport retries for refused connections while a pod is replaced.
+AGENT_CONNECT_RETRIES = int(os.getenv("AGENT_CONNECT_RETRIES", "2"))
+
+# HTTP status codes that are safe to retry (transient infrastructure faults).
+_RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+
+def _is_retryable_http_error(exc: httpx.HTTPError) -> bool:
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RETRYABLE_STATUS
+    return False
+
 
 def _post_agent(
     *,
@@ -35,22 +61,46 @@ def _post_agent(
     endpoint: str,
     payload: dict,
 ) -> dict:
-    """Call one agent service with bounded connection and response timeouts."""
+    """Call one agent with circuit breaking and bounded retries."""
 
-    timeout = httpx.Timeout(240.0, connect=5.0)
+    target = f"{base_url}{endpoint}"
+    timeout = httpx.Timeout(AGENT_REQUEST_TIMEOUT_SECONDS, connect=5.0)
+    transport = httpx.HTTPTransport(retries=AGENT_CONNECT_RETRIES)
+    attempts = max(1, AGENT_RETRY_ATTEMPTS)
+    last_error: Exception | None = None
 
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.post(
-                f"{base_url}{endpoint}",
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPError as exc:
-        raise RuntimeError(
-            f"Agent request failed for {base_url}{endpoint}: {exc}"
-        ) from exc
+    for attempt in range(1, attempts + 1):
+        agent_circuit_breaker.before_call(base_url)
+
+        try:
+            with httpx.Client(timeout=timeout, transport=transport) as client:
+                response = client.post(target, json=payload)
+                response.raise_for_status()
+                body = response.json()
+        except CircuitOpenError:
+            raise
+        except httpx.HTTPError as exc:
+            last_error = exc
+            agent_circuit_breaker.record_failure(base_url)
+            if attempt < attempts and _is_retryable_http_error(exc):
+                sleep_backoff(attempt)
+                continue
+            raise RuntimeError(
+                f"Agent request failed for {target}: {exc}"
+            ) from exc
+        except Exception as exc:
+            last_error = exc
+            agent_circuit_breaker.record_failure(base_url)
+            raise RuntimeError(
+                f"Agent request failed for {target}: {exc}"
+            ) from exc
+
+        agent_circuit_breaker.record_success(base_url)
+        return body
+
+    raise RuntimeError(
+        f"Agent request failed for {target}: {last_error}"
+    )
 
 
 def _parse_agent_response(

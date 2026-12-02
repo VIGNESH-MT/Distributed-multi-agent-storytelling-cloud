@@ -47,4 +47,5 @@ class AgenticRevisionResponse(BaseModel):
     critic_score: int
     critic_evaluations: int
     revision_attempts: int
+    conflict_rebases: int = 0
     provenance: dict[str, Any]
