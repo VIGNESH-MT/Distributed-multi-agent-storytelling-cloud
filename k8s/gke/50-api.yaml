@@ -133,10 +133,13 @@ metadata:
   name: storytelling-api-backend
   namespace: storytelling
 spec:
-  # The load balancer default (30 s) is shorter than a multi-agent revision.
+  # Longer than a multi-agent revision and long enough for SSE clients.
   timeoutSec: 900
   connectionDraining:
     drainingTimeoutSec: 60
+  # Keep SSE / streaming responses from being buffered oddly by the LB.
+  sessionAffinity:
+    affinityType: "NONE"
   healthCheck:
     type: HTTP
     requestPath: /health/ready

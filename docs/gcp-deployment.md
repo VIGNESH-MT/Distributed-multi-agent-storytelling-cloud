@@ -229,7 +229,18 @@ During a database outage the API's readiness check fails and the load
 balancer stops routing to it; writes are refused instead of diverging. This
 is the CP (consistency over availability) behaviour described in the report.
 
-## 9. Updating the application
+## 9. Robustness behaviour (current best practice)
+
+| Concern | Behaviour |
+|---|---|
+| Concurrent writers | Optimistic concurrency: stale commits return HTTP 409 |
+| Commit conflict after a long agent run | Server rebases onto the latest story and re-runs the workflow once (`AGENTIC_CONFLICT_REBASE_ATTEMPTS`) |
+| UI concurrent viewers | `GET /stories/{id}/stream` (SSE) pushes version updates; the studio listens automatically |
+| Transient agent / pod failures | HTTP retries with backoff + per-agent circuit breaker (`503 Retry-After`) |
+| kubectl from Cloud Shell | `03-deploy.sh` refreshes master authorized networks with the current public IP |
+| Scaling | HPA on CPU (2–4 replicas per service) + cluster node autoscaler |
+
+## 10. Updating the application
 
 On your machine: commit and push. In Cloud Shell:
 
@@ -240,7 +251,7 @@ git pull
 
 Rolling updates use `maxUnavailable: 0`, so the service stays available.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Likely cause and fix |
 |---|---|
@@ -252,7 +263,7 @@ Rolling updates use `maxUnavailable: 0`, so the service stays available.
 | Agentic revision returns 502 from an agent | `kubectl -n storytelling logs deploy/storytelling-plot-agent`; usually a missing/invalid Gemini key or Gemini rate limiting |
 | HPA shows `<unknown>` targets | Metrics need about a minute after pods start |
 
-## 11. Tear down (stop all charges)
+## 12. Tear down (stop all charges)
 
 ```bash
 ./scripts/gcp/99-teardown.sh

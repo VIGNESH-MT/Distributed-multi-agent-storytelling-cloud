@@ -1,11 +1,14 @@
-﻿from uuid import UUID
+﻿import asyncio
+import json
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.agents.resilience import CircuitOpenError
 from app.db.models import Story
 from app.db.session import SessionLocal
-
 from app.schemas.story import (
     AgenticRevisionRequest,
     AgenticRevisionResponse,
@@ -14,15 +17,11 @@ from app.schemas.story import (
     StoryRevisionRequest,
     StoryRevisionResponse,
 )
-
+from app.services.agent_workflow_service import execute_agentic_revision
 from app.services.story_service import (
     StoryNotFoundError,
     StoryVersionConflictError,
     commit_story_revision,
-)
-
-from app.services.agent_workflow_service import (
-    execute_agentic_revision,
 )
 
 
@@ -80,6 +79,65 @@ def get_story(
         )
 
     return story
+
+
+@router.get("/{story_id}/stream")
+async def stream_story(story_id: UUID):
+    """Server-Sent Events feed of canonical story updates.
+
+    Clients receive an initial snapshot, then an event whenever the
+    committed version changes. Poll interval is short so concurrent
+    browsers stay aligned without WebSockets.
+    """
+
+    def _load() -> Story | None:
+        db = SessionLocal()
+        try:
+            return db.get(Story, story_id)
+        finally:
+            db.close()
+
+    story = await asyncio.to_thread(_load)
+    if story is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Story not found.",
+        )
+
+    async def event_generator():
+        last_version: int | None = None
+
+        while True:
+            current = await asyncio.to_thread(_load)
+            if current is None:
+                payload = {"type": "deleted", "story_id": str(story_id)}
+                yield f"event: deleted\ndata: {json.dumps(payload)}\n\n"
+                break
+
+            if last_version != current.version:
+                last_version = current.version
+                payload = {
+                    "type": "story",
+                    "id": str(current.id),
+                    "title": current.title,
+                    "content": current.content,
+                    "version": current.version,
+                    "updated_at": current.updated_at.isoformat(),
+                }
+                yield f"event: story\ndata: {json.dumps(payload)}\n\n"
+
+            yield ": keepalive\n\n"
+            await asyncio.sleep(2)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post(
@@ -150,6 +208,19 @@ def create_agentic_revision(
     except StoryNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except CircuitOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+            headers={"Retry-After": "30"},
+        ) from exc
+
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
 

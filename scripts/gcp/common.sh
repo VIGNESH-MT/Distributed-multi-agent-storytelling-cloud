@@ -36,8 +36,9 @@ AR_REPO="${AR_REPO:-storytelling}"
 BUILD_WITH="${BUILD_WITH:-cloudbuild}"
 STATIC_IP_NAME="${STATIC_IP_NAME:-storytelling-ip}"
 AGENT_PROVIDER="${AGENT_PROVIDER:-gemini}"
-GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.6-flash}"
+GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
 MOCK_AGENT_CPU_MS="${MOCK_AGENT_CPU_MS:-0}"
+AGENTIC_CONFLICT_REBASE_ATTEMPTS="${AGENTIC_CONFLICT_REBASE_ATTEMPTS:-1}"
 
 # Every gcloud command in these scripts targets this project.
 export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
@@ -96,4 +97,27 @@ grant_project_role() {
 db_private_ip() {
   gcloud sql instances describe "$DB_INSTANCE" --format=json \
     | python3 -c 'import json,sys; print(next(a["ipAddress"] for a in json.load(sys.stdin)["ipAddresses"] if a["type"] == "PRIVATE"))'
+}
+
+cloud_shell_ip() {
+  curl -s --max-time 5 ifconfig.me || curl -s --max-time 5 https://api.ipify.org || true
+}
+
+# Private GKE control planes only accept kubectl from master authorized
+# networks. Cloud Shell's egress IP changes between sessions, so refresh it
+# before every kubectl-using script.
+ensure_master_authorized_networks() {
+  local my_ip
+  my_ip="$(cloud_shell_ip)"
+  if [[ -z "$my_ip" ]]; then
+    warn "Could not detect public IP; kubectl may time out."
+    return 0
+  fi
+
+  log "Allowing kubectl from ${my_ip}/32 (Cloud Shell / operator IP)"
+  gcloud container clusters update "$CLUSTER_NAME" \
+    --region "$REGION" \
+    --enable-master-authorized-networks \
+    --master-authorized-networks "${my_ip}/32" \
+    --quiet
 }

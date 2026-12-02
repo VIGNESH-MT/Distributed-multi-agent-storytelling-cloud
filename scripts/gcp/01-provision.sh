@@ -175,6 +175,7 @@ if ! exists gcloud container clusters describe "$CLUSTER_NAME" --region "$REGION
     --enable-managed-prometheus
 fi
 
+ensure_master_authorized_networks
 gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$REGION"
 
 log "Provisioning complete"

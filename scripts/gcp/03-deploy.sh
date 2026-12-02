@@ -12,6 +12,7 @@ case "$AGENT_PROVIDER" in
   *) die "AGENT_PROVIDER must be 'gemini' or 'mock' (got '$AGENT_PROVIDER')" ;;
 esac
 
+ensure_master_authorized_networks
 log "Connecting kubectl to $CLUSTER_NAME"
 gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$REGION"
 
@@ -42,6 +43,7 @@ render() {
     -e "s|__AGENT_PROVIDER__|${AGENT_PROVIDER}|g" \
     -e "s|__GEMINI_MODEL__|${GEMINI_MODEL}|g" \
     -e "s|__MOCK_AGENT_CPU_MS__|${MOCK_AGENT_CPU_MS}|g" \
+    -e "s|__CONFLICT_REBASE_ATTEMPTS__|${AGENTIC_CONFLICT_REBASE_ATTEMPTS}|g" \
     -e "s|__STATIC_IP_NAME__|${STATIC_IP_NAME}|g" \
     -e "s|__CONFIG_HASH__|${CONFIG_HASH:-}|g" \
     "$1" > "$2"
