@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  Python 3.12 · FastAPI · LangGraph · Gemini · PostgreSQL · K3s · Kubernetes · Multipass · Buildah
+  Python 3.12 · FastAPI · LangGraph · Gemini · PostgreSQL · K3s · GKE · Cloud SQL · Kubernetes · Multipass · Buildah
 </p>
 
 ---
@@ -21,7 +21,7 @@ The system decomposes storytelling into specialised autonomous responsibilities 
 
 A coordination layer manages agent execution, while PostgreSQL maintains an authoritative, version-controlled representation of the shared story.
 
-The infrastructure is built using two Ubuntu virtual machines provisioned through Multipass and connected through a lightweight Kubernetes cluster powered by K3s.
+The first private-cloud iteration uses two Ubuntu virtual machines provisioned through Multipass and connected through a lightweight Kubernetes cluster powered by K3s. A second deployment target runs the same application on a regional private-node GKE cluster with Cloud SQL for PostgreSQL.
 
 The project combines five key engineering domains:
 
@@ -61,7 +61,7 @@ How can a distributed multi-agent application coordinate autonomous narrative ge
 | Unbounded agent revisions | Bounded revision policy |
 | Distributed workload execution | Kubernetes-based deployment architecture |
 | Resource constraints | Kubernetes requests, limits and resource quotas |
-| Unobservable execution | Planned monitoring and experimental instrumentation |
+| Unobservable execution | Health probes, provenance traces, Cloud Monitoring / Logging |
 
 ## 3. Research Question, Hypothesis and Objectives
 
@@ -360,7 +360,12 @@ flowchart TB
     class COORD coordinator
 ```
 
-The logical separation of agents is implemented in the application code. Independent container deployment and placement across both cloud nodes remain deployment objectives.
+Agents can run in two modes controlled by `AGENT_EXECUTION_MODE`:
+
+- **`local`:** plot, character and critic execute inside the API process (default for local development).
+- **`remote`:** the LangGraph coordinator calls independently deployed agent HTTP services (`app/agent_services/` + `app/agents/remote_agents.py`).
+
+On GKE, agents run as separate Deployments with HPA, NetworkPolicy isolation, retries and per-agent circuit breakers.
 
 ## 7. Application Orchestration Using LangGraph
 
@@ -429,9 +434,9 @@ The current workflow has a maximum of two revision attempts. It terminates with 
 | Structured state validation | Pydantic |
 | Application API | FastAPI |
 | Container scheduling | Kubernetes |
-| Cluster workload management | K3s |
+| Cluster workload management | K3s / GKE |
 | Container execution | containerd |
-| Shared persistent state | PostgreSQL |
+| Shared persistent state | PostgreSQL / Cloud SQL |
 
 ## 8. Shared-State Consistency Architecture
 
@@ -598,7 +603,7 @@ However, the approach introduces availability limitations.
 | Agent failure | Workflow execution may fail or require retry |
 | Worker node failure | Workloads on that node may become unavailable |
 
-The current deployment uses one PostgreSQL instance and does not provide database high availability.
+The default deployment uses one PostgreSQL instance (K3s PVC or zonal Cloud SQL) and does not enable database high availability unless `DB_AVAILABILITY=REGIONAL` is configured on GCP.
 
 Optimistic concurrency control is not distributed consensus. The system does not claim to maintain authoritative write availability during database isolation.
 
@@ -622,7 +627,7 @@ Optimistic concurrency control is not distributed consensus. The system does not
 | FastAPI | REST API framework |
 | LangGraph | Multi-agent workflow orchestration |
 | LangChain Google GenAI | Gemini integration |
-| Gemini 3.6 Flash | Tested language model |
+| Gemini 2.5 Flash | Default language model (`GEMINI_MODEL`) |
 | Pydantic | Structured validation and schemas |
 | SQLAlchemy | ORM and database transactions |
 | Psycopg | PostgreSQL driver |
@@ -635,16 +640,23 @@ Optimistic concurrency control is not distributed consensus. The system does not
 
 | Technology | Purpose |
 |---|---|
-| Windows 10 Pro | Physical development host |
+| Windows 10/11 Pro | Physical development host |
 | Hyper-V | Virtualisation |
-| Multipass | Virtual-machine provisioning |
+| Multipass | Virtual-machine provisioning (K3s iteration) |
 | Ubuntu 24.04 LTS | Cloud-node operating system |
-| K3s | Lightweight Kubernetes distribution |
+| K3s | Lightweight Kubernetes distribution (first private cloud) |
+| GKE | Regional private-node Kubernetes cluster (GCP iteration) |
+| Cloud SQL | Managed PostgreSQL 16 with private IP |
+| Artifact Registry | Container image registry |
+| Cloud Build | Remote OCI image builds |
+| Cloud NAT / VPC | Private networking and egress for Gemini API |
 | Kubernetes | Container workload orchestration |
 | containerd | Container runtime |
-| Buildah | OCI image construction |
+| Buildah | OCI image construction on Multipass/K3s |
 | PostgreSQL 16 | Persistent shared-state database |
-| Kubernetes PVC | Persistent volume allocation |
+| HorizontalPodAutoscaler | Per-service replica autoscaling on GKE |
+| NetworkPolicy | API-only access to agent services |
+| Kubernetes PVC | Persistent volume allocation (K3s) |
 | ResourceQuota | Namespace resource constraints |
 | LimitRange | Default and maximum resource policies |
 | Git | Source control |
@@ -657,53 +669,71 @@ Distributed-multi-agent-storytelling-cloud/
 │
 ├── app/
 │   ├── agents/
-│   │   ├── graph.py
-│   │   ├── model.py
+│   │   ├── graph.py                 # LangGraph workflow (local/remote)
+│   │   ├── model.py                 # Gemini adapter
+│   │   ├── mock_story_agents.py     # Deterministic mock agents
+│   │   ├── provenance.py            # Execution traces
+│   │   ├── remote_agents.py         # HTTP clients for remote agents
+│   │   ├── resilience.py            # Retries + circuit breakers
 │   │   ├── schemas.py
-│   │   └── story_agents.py
+│   │   └── story_agents.py          # Provider switch (gemini|mock)
+│   │
+│   ├── agent_services/              # Standalone agent FastAPI apps
+│   │   ├── plot.py
+│   │   ├── character.py
+│   │   ├── critic.py
+│   │   └── common.py
 │   │
 │   ├── api/
-│   │   ├── main.py
+│   │   ├── main.py                  # API + health + static studio
 │   │   └── routes/
-│   │       └── stories.py
+│   │       └── stories.py           # CRUD, revisions, SSE stream
 │   │
 │   ├── core/
 │   │   └── config.py
 │   │
 │   ├── db/
-│   │   └── models.py
+│   │   ├── models.py
+│   │   └── session.py
 │   │
 │   ├── schemas/
 │   │   └── story.py
 │   │
-│   └── services/
-│       ├── agent_workflow_service.py
-│       └── story_service.py
+│   ├── services/
+│   │   ├── agent_workflow_service.py  # VPCC + conflict rebase
+│   │   └── story_service.py           # Version-checked commits
+│   │
+│   └── static/                      # Storytelling Studio UI
+│       ├── index.html
+│       ├── app.js
+│       └── styles.css
 │
 ├── docs/
-│   └── Architecture and research documentation
-│
-├── experiments/
-│   └── Experimental configurations and results
-│
-├── evidence/
-│   └── Implementation and evaluation evidence
+│   ├── gcp-deployment.md
+│   └── team/                        # Per-contributor perspective docs
 │
 ├── k8s/
-│   └── Kubernetes manifests
+│   ├── storytelling-api.yaml        # K3s / Multipass iteration
+│   └── gke/                         # GKE manifests + migration Job
 │
 ├── migrations/
-│   └── Database migration scripts
+│   └── Alembic migration scripts
 │
 ├── scripts/
-│   └── Development and verification scripts
+│   ├── gcp/                         # provision / build / deploy / teardown
+│   ├── load_test.py                 # Conflict + throughput experiments
+│   ├── verify_postgres.py
+│   ├── verify_story_events.py
+│   └── test_*.py                    # Manual verification helpers
 │
-├── tests/
-│   └── Automated application and workflow tests
+├── tests/                           # Pytest regression suite
 │
 ├── .env.example
-├── .gitignore
 ├── alembic.ini
+├── character-agent.yaml             # K3s agent Deployments
+├── plot-agent.yaml
+├── critic-agent.yaml
+├── cloudbuild.yaml
 ├── Containerfile
 ├── pytest.ini
 ├── requirements.in
@@ -711,6 +741,8 @@ Distributed-multi-agent-storytelling-cloud/
 ├── VERSION
 └── README.md
 ```
+
+`experiments/` is created when you run `scripts/load_test.py` with an `--output` path; it is not committed by default.
 
 ## 12. Local Development and Execution
 
@@ -770,9 +802,7 @@ Linux/macOS:
 cp .env.example .env
 ```
 
-Configure the local PostgreSQL connection and model credentials.
-
-Example:
+Configure the local PostgreSQL connection and model credentials. Start from `.env.example`:
 
 ```dotenv
 POSTGRES_HOST=127.0.0.1
@@ -781,15 +811,45 @@ POSTGRES_DB=storytelling
 POSTGRES_USER=storyapp
 POSTGRES_PASSWORD=replace_with_your_local_secret
 
+# gemini | mock
+STORY_AGENT_PROVIDER=gemini
 GEMINI_API_KEY=replace_with_your_api_key
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-2.5-flash
+
+# local: agents inside the API process; remote: HTTP agent services
+AGENT_EXECUTION_MODE=local
+PLOT_AGENT_URL=http://storytelling-plot-agent:8000
+CHARACTER_AGENT_URL=http://storytelling-character-agent:8000
+CRITIC_AGENT_URL=http://storytelling-critic-agent:8000
+
+AGENT_REQUEST_TIMEOUT_SECONDS=240
+AGENT_RETRY_ATTEMPTS=2
+AGENT_CIRCUIT_FAILURE_THRESHOLD=3
+AGENT_CIRCUIT_RESET_SECONDS=30
+AGENTIC_CONFLICT_REBASE_ATTEMPTS=1
+MOCK_AGENT_CPU_MS=0
 ```
 
 Never commit `.env` or publish API credentials.
 
-### 12.6 Run the local application
+### 12.6 Apply database migrations
+
+With PostgreSQL reachable on the configured host/port:
 
 ```bash
+alembic upgrade head
+```
+
+### 12.7 Run the local application
+
+```bash
+python -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+For infrastructure/scaling checks without Gemini cost:
+
+```powershell
+$env:STORY_AGENT_PROVIDER = "mock"
 python -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
@@ -797,13 +857,13 @@ Open:
 
 | URL | Purpose |
 |---|---|
-| http://127.0.0.1:8000/ | Redirects to API documentation |
+| http://127.0.0.1:8000/ | Storytelling Studio UI |
 | http://127.0.0.1:8000/docs | Interactive Swagger API |
 | http://127.0.0.1:8000/health | Application health and version |
 | http://127.0.0.1:8000/health/live | Liveness check |
-| http://127.0.0.1:8000/health/ready | Readiness check |
+| http://127.0.0.1:8000/health/ready | Readiness check (requires DB) |
 
-### 12.7 Application endpoints
+### 12.8 Application endpoints
 
 | Endpoint | Method | Purpose |
 |---|---|---|
@@ -812,10 +872,11 @@ Open:
 | `/health/ready` | GET | Readiness |
 | `/stories` | POST | Create a story |
 | `/stories/{story_id}` | GET | Retrieve a story |
+| `/stories/{story_id}/stream` | GET | SSE feed of committed story updates |
 | `/stories/{story_id}/revisions` | POST | Submit a version-controlled revision |
 | `/stories/{story_id}/agentic-revisions` | POST | Execute an agentic revision workflow |
 
-The interactive Swagger documentation provides the available request and response schemas.
+Standalone agent services expose `/health` and `/invoke` when run from `app.agent_services.*`. The interactive Swagger documentation provides request and response schemas.
 
 ## 13. Containerisation and Kubernetes Deployment
 
@@ -852,9 +913,9 @@ This provides a controlled environment for evaluating how agent workloads behave
 
 ### 13.3 Deployment topology
 
-The target deployment places independently running agent services across the two K3s nodes.
+**K3s / Multipass:** manifests in `k8s/storytelling-api.yaml` and the root `*-agent.yaml` files place the API and agent workloads on the two-node research cluster.
 
-The complete distributed application rollout and agent placement remain deployment milestones. The existence of two Kubernetes nodes alone does not demonstrate that all agent services are independently deployed across both nodes.
+**GKE:** manifests in `k8s/gke/` deploy the API coordinator and three independent agent services with HPA (2–4 replicas), zone/node topology spread, NetworkPolicy, a migration Job and a global HTTP load balancer.
 
 ### 13.4 Google Cloud (GKE) deployment
 
@@ -1031,8 +1092,9 @@ Download your `experiments/*.json` files first. Teardown deletes the database an
 
 #### Known limits
 
-- The GCP scripts have not yet been run against a real project, so the first run may surface small errors. Fix them in `scripts/gcp/` as they appear.
-- `tests/test_story_service.py` and the live readiness test need a running PostgreSQL. Run them against Cloud SQL from inside the cluster, or against a local database on port 15432.
+- Free-trial GCP accounts are limited to 8 vCPUs; keep `MAX_NODES` at 3–4 for `e2-standard-2`.
+- First load-balancer provisioning can take 5–10 minutes (`404`/`502` until ready).
+- `tests/test_story_service.py` and the live readiness path need a running PostgreSQL instance (local port `15432` or Cloud SQL).
 
 ## 14. Testing and Verification
 
@@ -1042,24 +1104,25 @@ The project uses application-level automated tests and infrastructure-level veri
 
 Current regression tests cover:
 
-- API health behaviour.
-- Story service operations.
-- Structured agent output validation.
-- Required character dialogue.
-- Critic approval behaviour.
-- Bounded revision attempts.
-- Revision feedback propagation.
-- Transactional story commits.
-- Stale-version rejection.
-- Missing-story handling.
+- API health, liveness, readiness and OpenAPI availability.
+- Database-unavailable readiness and write handling (`503`).
+- Story service commits and stale-version rejection.
+- Mock agent behaviour and revision feedback.
+- LangGraph approval, rejection, revision limits and feedback propagation.
+- Local and remote provenance / agent execution traces.
+- Remote agent HTTP endpoints (`app/agent_services`).
+- Retries and circuit-breaker behaviour.
+- Commit-time conflict rebase (`AGENTIC_CONFLICT_REBASE_ATTEMPTS`).
 
-Run:
+Run (mock agents; no Gemini key required for most unit tests):
 
-```bash
-pytest -v
+```powershell
+$env:POSTGRES_PASSWORD = "test"
+$env:STORY_AGENT_PROVIDER = "mock"
+pytest tests -v
 ```
 
-**Current verified regression checkpoint: 10 passing tests.**
+`tests/test_story_service.py` and the live readiness path need a reachable PostgreSQL instance (local port `15432` or Cloud SQL).
 
 ### 14.2 Infrastructure tests
 
@@ -1173,28 +1236,26 @@ The current environment is a research deployment rather than a production-grade 
 
 Further work includes:
 
-- Database backup and restore verification.
-- Encrypted secret storage at rest.
-- Network policies and service isolation.
+- Database backup and restore verification under failure drills.
 - Stronger user authentication and authorisation.
-- Database redundancy and failover.
+- Optional Cloud SQL regional HA and measured failover.
 - More comprehensive security testing.
+
+Already in place on the GKE path: Secret Manager credentials, NetworkPolicy agent isolation, non-root read-only containers, and private nodes / private database IPs.
 
 ## 17. Limitations and Future Research
 
 ### 17.1 Distributed agent deployment
 
-Independent deployment and scheduling of the agent services across multiple Kubernetes nodes must be demonstrated and evaluated.
+Independent agent Deployments with remote HTTP execution are implemented on GKE (`AGENT_EXECUTION_MODE=remote`). Comparative evaluation of local versus remote coordination overhead under load remains an experimental task.
 
 ### 17.2 Database availability
 
-The current PostgreSQL deployment is a single instance and therefore represents a single point of failure.
-
-A replicated database architecture and tested recovery procedure would improve availability.
+The default Cloud SQL configuration is zonal (`DB_AVAILABILITY=ZONAL`) and remains a single point of failure unless regional HA is enabled. Failover and restore procedures should still be measured and documented.
 
 ### 17.3 Coordination overhead
 
-Proposal generation, critique and version validation may increase response latency. Their performance impact requires comparison against simpler coordination approaches.
+Proposal generation, critique, conflict rebase and version validation may increase response latency. Their performance impact requires comparison against simpler coordination approaches.
 
 ### 17.4 Model reliability
 
@@ -1202,23 +1263,17 @@ Language models can produce incomplete or inconsistent output. Structured schema
 
 ### 17.5 Horizontal scaling
 
-Resource-aware scaling requires monitoring, explicit resource bounds and deployment verification.
-
-Infrastructure scaling and intelligent agent reasoning must remain separate responsibilities.
+GKE HPA and node autoscaling are configured. Measured throughput and latency curves under controlled load still need to be recorded for the report (`scripts/load_test.py`).
 
 ### 17.6 User interface
 
-A dedicated graphical storytelling interface is a planned application layer beyond the current API documentation and endpoints.
+The Storytelling Studio UI (`app/static/`) is available at `/` and uses SSE (`/stories/{id}/stream`) for live updates. Multi-user authentication and richer collaboration tooling remain out of scope.
 
 ### 17.7 Further research directions
 
-- Multi-user collaborative story sessions.
-- Real-time shared-state notifications.
-- Independent agent scaling.
-- Prometheus and Grafana monitoring.
-- Automated resource-aware scaling.
-- Database recovery and resilience experiments.
-- Improved agent provenance.
+- Multi-user collaborative story sessions with authentication.
+- Comparative local vs remote agent latency studies.
+- Database recovery and resilience experiments (including optional Cloud SQL regional HA).
 - Comparative consistency and availability policies.
 - Energy-aware workload scheduling.
 
@@ -1247,25 +1302,21 @@ This table distinguishes completed implementation work from remaining engineerin
 | Workstream | Status |
 |---|---|
 | Research problem and architecture | Designed |
-| Multipass virtual machines | Established |
-| Two-node K3s cluster | Operational |
-| PostgreSQL persistent storage | Deployed and tested |
-| FastAPI application | Implemented |
-| Plot Agent | Implemented |
-| Character Agent | Implemented |
-| Critic Agent | Implemented |
-| LangGraph workflow | Implemented and tested |
-| Bounded revision feedback | Implemented and tested |
-| Version-checked transactional commits | Implemented and tested |
-| Gemini model connectivity | Verified |
-| Container image 0.1.1 | Built and imported into VM1 |
-| Image distribution to VM2 | Pending |
-| Complete Kubernetes application rollout | Pending |
-| Independent agent deployment across nodes | Pending |
-| Graphical storytelling interface | Pending |
-| Live multi-user synchronisation | Pending |
-| Monitoring and dynamic scaling | Pending |
-| Comparative performance experiments | Pending |
+| Multipass / two-node K3s private cloud | Established (first iteration) |
+| PostgreSQL persistent storage (K3s PVC) | Deployed and tested |
+| FastAPI application (API `0.1.2`) | Implemented |
+| Plot / Character / Critic agents | Implemented (gemini + mock) |
+| LangGraph workflow + bounded revisions | Implemented and tested |
+| Version-checked transactional commits (VPCC) | Implemented and tested |
+| Agent provenance traces | Implemented and tested |
+| Remote agent services + resilience | Implemented and tested |
+| Commit-time conflict rebase | Implemented and tested |
+| Storytelling Studio UI + SSE live updates | Implemented |
+| Gemini model connectivity | Verified (`gemini-2.5-flash`) |
+| GKE private VPC + Cloud SQL manifests/scripts | Implemented |
+| Independent agent deployment on GKE | Implemented (HPA 2–4) |
+| Monitoring / dynamic scaling tooling | Configured (measure under load) |
+| Comparative performance experiments | Pending measured results |
 | Final demonstration and critical review | Pending |
 
 **Implementation status is not equivalent to research validation.** A working component does not establish a performance improvement until the corresponding experiment has been conducted.
@@ -1288,18 +1339,23 @@ Experimental reports should include sufficient configuration and workload inform
 
 ## 21. Project Information
 
-**Author:** Vignesh Murugesan
-
-**Email:** vigneshmurugesan8588@gmail.com
-
 **Project:** Consistency-Aware Distributed Multi-Agent Storytelling Cloud
 
 **Module:** CO4219 / CO7219 — Internet and Cloud Computing
 
-**Project type:** Individual research and engineering implementation
+**Team perspectives** (see `docs/team/`):
+
+| Contributor | Focus |
+|---|---|
+| Vignesh Murugesan | Architecture and GCP platform |
+| Nancy Amalya Amalraj | GCP deployment, scaling, reliability and observability |
+| Mohammed Alfaz Khadar | Multi-agent AI layer and LangGraph orchestration |
+| Shayan Mohammed | Consistency, API, data and UI |
 
 **Repository:**  
 https://github.com/VIGNESH-MT/Distributed-multi-agent-storytelling-cloud
+
+**Branch used for GCP work:** `dev-phase-gcp-1`
 
 **Research areas:**
 
