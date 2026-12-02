@@ -137,9 +137,6 @@ spec:
   timeoutSec: 900
   connectionDraining:
     drainingTimeoutSec: 60
-  # Keep SSE / streaming responses from being buffered oddly by the LB.
-  sessionAffinity:
-    affinityType: "NONE"
   healthCheck:
     type: HTTP
     requestPath: /health/ready
